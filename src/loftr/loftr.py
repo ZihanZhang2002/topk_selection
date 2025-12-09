@@ -10,6 +10,7 @@ from ..utils.misc import detect_NaN
 
 from loguru import logger
 
+
 def reparameter(matcher):
     module = matcher.backbone.layer0
     if hasattr(module, 'switch_to_deploy'):
@@ -24,17 +25,25 @@ def reparameter(matcher):
                 module.switch_to_deploy()
     return matcher
 
+
 class LoFTR(nn.Module):
     def __init__(self, config, profiler=None):
         super().__init__()
         # Misc
+        # 这里的 config 是 lower_config 之后的 cfg['loftr'] dict
         self.config = config
         self.profiler = profiler
 
         # Modules
-        self.backbone = build_backbone(config)            
+        self.backbone = build_backbone(config)
         self.loftr_coarse = LocalFeatureTransformer(config)
-        self.coarse_matching = CoarseMatching(config['match_coarse'])
+
+        # 从 coarse 配置里拿 d_model（例如 256），传给 CoarseMatching 用来构造 ScoreHead
+        d_model = config['coarse']['d_model']
+        # CoarseMatching 内部会根据 config['match_coarse'] 决定是否启用 ScoreHead、
+        # 阈值 / top-k 剪枝等
+        self.coarse_matching = CoarseMatching(config['match_coarse'], d_model=d_model)
+
         self.fine_preprocess = FinePreprocess(config)
         self.fine_matching = FineMatching(config)
 
@@ -51,7 +60,8 @@ class LoFTR(nn.Module):
         # 1. Local Feature CNN
         data.update({
             'bs': data['image0'].size(0),
-            'hw0_i': data['image0'].shape[2:], 'hw1_i': data['image1'].shape[2:]
+            'hw0_i': data['image0'].shape[2:], 
+            'hw1_i': data['image1'].shape[2:]
         })
 
         if data['hw0_i'] == data['hw1_i']:  # faster & better BN convergence
@@ -73,11 +83,11 @@ class LoFTR(nn.Module):
                 'feats_x1_1': ret_dict1['feats_x1'],
             })
 
-
         mul = self.config['resolution'][0] // self.config['resolution'][1]
         data.update({
-            'hw0_c': feat_c0.shape[2:], 'hw1_c': feat_c1.shape[2:],
-            'hw0_f': [feat_c0.shape[2] * mul, feat_c0.shape[3] * mul] ,
+            'hw0_c': feat_c0.shape[2:], 
+            'hw1_c': feat_c1.shape[2:],
+            'hw0_f': [feat_c0.shape[2] * mul, feat_c0.shape[3] * mul],
             'hw1_f': [feat_c1.shape[2] * mul, feat_c1.shape[3] * mul]
         })
 
@@ -90,31 +100,36 @@ class LoFTR(nn.Module):
 
         feat_c0 = rearrange(feat_c0, 'n c h w -> n (h w) c')
         feat_c1 = rearrange(feat_c1, 'n c h w -> n (h w) c')
-        
+
         # detect NaN during mixed precision training
         if self.config['replace_nan'] and (torch.any(torch.isnan(feat_c0)) or torch.any(torch.isnan(feat_c1))):
             detect_NaN(feat_c0, feat_c1)
-            
+
         # 3. match coarse-level
-        self.coarse_matching(feat_c0, feat_c1, data, 
-                                mask_c0=mask_c0.view(mask_c0.size(0), -1) if mask_c0 is not None else mask_c0, 
-                                mask_c1=mask_c1.view(mask_c1.size(0), -1) if mask_c1 is not None else mask_c1
-                                )
+        #    这里 coarse_matching 内部会：
+        #      - 计算 conf_matrix & coarse matches
+        #      - 如果启用 ScoreHead，则计算 coarse_scores 并写入 data['coarse_scores']
+        #      - 在 eval/test 时根据 INFER_THRESHOLD / INFER_TOPK 做剪枝
+        self.coarse_matching(
+            feat_c0, feat_c1, data,
+            mask_c0=mask_c0.view(mask_c0.size(0), -1) if mask_c0 is not None else mask_c0,
+            mask_c1=mask_c1.view(mask_c1.size(0), -1) if mask_c1 is not None else mask_c1
+        )
 
         # prevent fp16 overflow during mixed precision training
         feat_c0, feat_c1 = map(lambda feat: feat / feat.shape[-1]**.5,
-                        [feat_c0, feat_c1])
+                               [feat_c0, feat_c1])
 
         # 4. fine-level refinement
         feat_f0_unfold, feat_f1_unfold = self.fine_preprocess(feat_c0, feat_c1, data)
-        
+
         # detect NaN during mixed precision training
         if self.config['replace_nan'] and (torch.any(torch.isnan(feat_f0_unfold)) or torch.any(torch.isnan(feat_f1_unfold))):
             detect_NaN(feat_f0_unfold, feat_f1_unfold)
-        
+
         del feat_c0, feat_c1, mask_c0, mask_c1
 
-        # 5. match fine-level            
+        # 5. match fine-level
         self.fine_matching(feat_f0_unfold, feat_f1_unfold, data)
 
     def load_state_dict(self, state_dict, *args, **kwargs):

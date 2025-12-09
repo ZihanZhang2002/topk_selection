@@ -1,4 +1,3 @@
-
 from collections import defaultdict
 import pprint
 from loguru import logger
@@ -24,6 +23,7 @@ from src.utils.misc import lower_config, flattenList
 from src.utils.profiler import PassThroughProfiler
 
 from torch.profiler import profile
+
 
 def reparameter(matcher):
     module = matcher.backbone.layer0
@@ -61,8 +61,8 @@ class PL_LoFTR(pl.LightningModule):
         # Pretrained weights
         if pretrained_ckpt:
             state_dict = torch.load(pretrained_ckpt, map_location='cpu')['state_dict']
-            msg=self.matcher.load_state_dict(state_dict, strict=False)
-            logger.info(f"Load \'{pretrained_ckpt}\' as pretrained checkpoint")
+            msg = self.matcher.load_state_dict(state_dict, strict=False)
+            logger.info(f"Load '{pretrained_ckpt}' as pretrained checkpoint")
         
         # Testing
         self.warmup = False
@@ -125,21 +125,47 @@ class PL_LoFTR(pl.LightningModule):
         metrics = {
             # to filter duplicate pairs caused by DistributedSampler
             'identifiers': ['#'.join(rel_pair_names[b]) for b in range(bs)],
-            'epi_errs': [(batch['epi_errs'].reshape(-1,1))[batch['m_bids'] == b].reshape(-1).cpu().numpy() for b in range(bs)],
+            'epi_errs': [(batch['epi_errs'].reshape(-1, 1))[batch['m_bids'] == b].reshape(-1).cpu().numpy() for b in range(bs)],
             'R_errs': batch['R_errs'],
             't_errs': batch['t_errs'],
             'inliers': batch['inliers'],
-            'num_matches': [batch['mconf'].shape[0]], # batch size = 1 only
-            }
+            'num_matches': [batch['mconf'].shape[0]],  # batch size = 1 only
+        }
         ret_dict = {'metrics': metrics}
         return ret_dict, rel_pair_names
     
     def training_step(self, batch, batch_idx):
         self._trainval_inference(batch)
-        
-        # logging
+
+        # ==== NEW: 在进度条中显示 score head 的损失 ====
+        # LoFTRLoss 已经把 loss_score 写进 batch['loss_scalars']（如果启用了 SCORE_WEIGHT）
+        if 'loss_score' in batch['loss_scalars']:
+            # 只在 progress bar 显示，不重复写 logger（logger 下面单独处理）
+            self.log(
+                'train/loss_score',
+                batch['loss_scalars']['loss_score'],
+                on_step=True,
+                on_epoch=False,
+                prog_bar=True,
+                logger=False,
+                sync_dist=False,
+            )
+        # 你也可以顺手把总 loss 挂到 progress bar（可选）
+        if 'loss' in batch['loss_scalars']:
+            self.log(
+                'train/loss',
+                batch['loss_scalars']['loss'],
+                on_step=True,
+                on_epoch=False,
+                prog_bar=True,
+                logger=False,
+                sync_dist=False,
+            )
+        # ==== END NEW ====
+
+        # logging to TensorBoard
         if self.trainer.global_rank == 0 and self.global_step % self.trainer.log_every_n_steps == 0:
-            # scalars
+            # scalars: 这里会自动包括 loss_score / loss_score_ce / loss_score_sparse（如果有）
             for k, v in batch['loss_scalars'].items():
                 self.logger.experiment.add_scalar(f'train/{k}', v, self.global_step)
 
@@ -209,6 +235,7 @@ class PL_LoFTR(pl.LightningModule):
             if self.trainer.global_rank == 0:
                 for k, v in loss_scalars.items():
                     mean_v = torch.stack(v).mean()
+                    # 这里也会自动写 avg_loss_score / avg_loss_score_ce / avg_loss_score_sparse 等
                     self.logger.experiment.add_scalar(f'val_{valset_idx}/avg_{k}', mean_v, global_step=cur_epoch)
 
                 for k, v in val_metrics_4tb.items():

@@ -28,7 +28,12 @@ class LoFTRLoss(nn.Module):
         # subpixel-level
         self.local_regressw = self.config['loftr']['fine_window_size']
         self.local_regress_temperature = self.config['loftr']['match_fine']['local_regress_temperature']
-        
+
+        # ===== NEW: score head loss config =====
+        # 来自 cfg.LOFTR.LOSS.SCORE_WEIGHT（>0 才启用 score loss）
+        self.score_weight = float(self.loss_config.get('score_weight', 0.0))
+        # 稀疏正则系数，来自 cfg.LOFTR.MATCH_COARSE.SPARSE_LAMBDA
+        self.sparse_lambda = float(self.config['loftr']['match_coarse'].get('sparse_lambda', 0.0))
 
     def compute_coarse_loss(self, conf, conf_gt, weight=None, overlap_weight=None):
         """ Point-wise CE / Focal Loss with 0 / 1 confidence as gt.
@@ -156,6 +161,55 @@ class LoFTRLoss(nn.Module):
             c_weight = None
         return c_weight
 
+    def _compute_score_loss(self, data):
+        """
+        NEW: score head 的 BCE-with-logits + 稀疏正则
+
+        需要：
+            data['coarse_scores']: [M']   （来自 CoarseMatching）
+            data['conf_matrix_gt']: [N, HW0, HW1]
+            data['b_ids'], 'i_ids', 'j_ids': [M']
+
+        返回：
+            total_score_loss, loss_score_ce, loss_score_sparse
+        """
+        if self.score_weight <= 0.0:
+            return None, None, None
+        if 'coarse_scores' not in data:
+            return None, None, None
+
+        coarse_scores = data['coarse_scores']  # [M']
+        b_ids = data['b_ids']
+        i_ids = data['i_ids']
+        j_ids = data['j_ids']
+        conf_matrix_gt = data['conf_matrix_gt']  # [N, HW0, HW1]
+
+        if coarse_scores.numel() == 0:
+            # 没有 coarse match，这一 batch 上不训练 score head
+            return None, None, None
+
+        # 标签：0 / 1
+        with torch.no_grad():
+            score_labels = conf_matrix_gt[b_ids, i_ids, j_ids].float()  # [M']
+
+        # BCE with logits
+        loss_score_ce = F.binary_cross_entropy_with_logits(
+            coarse_scores,
+            score_labels,
+            reduction='mean'
+        )
+
+        total_score_loss = self.score_weight * loss_score_ce
+        loss_score_sparse = None
+
+        # 稀疏正则：lambda * sigmoid(score).mean()
+        if self.sparse_lambda > 0.0:
+            prob = torch.sigmoid(coarse_scores)
+            loss_score_sparse = self.sparse_lambda * prob.mean()
+            total_score_loss = total_score_loss + loss_score_sparse
+
+        return total_score_loss, loss_score_ce, loss_score_sparse
+
     def forward(self, data):
         """
         Update:
@@ -224,6 +278,23 @@ class LoFTRLoss(nn.Module):
 
         loss += loss_l * self.loss_config['local_weight']
         loss_scalars.update({"loss_l":  loss_l.clone().detach().cpu()})
+
+        # 4. NEW: score head loss（BCE + 稀疏正则）
+        total_score_loss, loss_score_ce, loss_score_sparse = self._compute_score_loss(data)
+        if total_score_loss is not None:
+            loss += total_score_loss
+            # logging
+            loss_scalars.update({
+                "loss_score": total_score_loss.clone().detach().cpu()
+            })
+            if loss_score_ce is not None:
+                loss_scalars.update({
+                    "loss_score_ce": loss_score_ce.clone().detach().cpu()
+                })
+            if loss_score_sparse is not None:
+                loss_scalars.update({
+                    "loss_score_sparse": loss_score_sparse.clone().detach().cpu()
+                })
 
         loss_scalars.update({'loss': loss.clone().detach().cpu()})
         data.update({"loss": loss, "loss_scalars": loss_scalars})

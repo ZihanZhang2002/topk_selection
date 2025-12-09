@@ -39,6 +39,20 @@ _CN.LOFTR.MATCH_COARSE.SPARSE_SPVS = True
 _CN.LOFTR.MATCH_COARSE.SKIP_SOFTMAX = False
 _CN.LOFTR.MATCH_COARSE.FP16MATMUL = False
 
+# ==== NEW: Score head + inference pruning config ====
+# 是否启用 coarse score head（训练/推理）
+_CN.LOFTR.MATCH_COARSE.SCORE_NET = False
+# ScoreHead MLP 的隐藏维度
+_CN.LOFTR.MATCH_COARSE.SCORE_HIDDEN_DIM = 128
+# 输入是否拼上原始 coarse 置信度（dual-softmax 的 mconf）
+_CN.LOFTR.MATCH_COARSE.SCORE_USE_CONF = True
+# 稀疏正则系数 λ（>0 时，对 sigmoid(score) 做均值惩罚，鼓励整体偏稀疏）
+_CN.LOFTR.MATCH_COARSE.SPARSE_LAMBDA = 0.0
+# 推理阶段剪枝阈值：对 mconf_new = mconf * sigmoid(score)，保留 >= 阈值 的 match（0 表示不启用）
+_CN.LOFTR.MATCH_COARSE.INFER_THRESHOLD = 0.0
+# 推理阶段 per-image top-k 剪枝：对每张图保留 top-k 最高的 mconf_new（-1 表示不启用）
+_CN.LOFTR.MATCH_COARSE.INFER_TOPK = -1
+
 # 4. Fine-Matching config
 _CN.LOFTR.MATCH_FINE = CN()
 _CN.LOFTR.MATCH_FINE.SPARSE_SPVS = True
@@ -65,6 +79,10 @@ _CN.LOFTR.LOSS.NEG_WEIGHT = 1.0
 _CN.LOFTR.LOSS.FINE_TYPE = 'l2_with_std'  # ['l2_with_std', 'l2']
 _CN.LOFTR.LOSS.FINE_WEIGHT = 1.0
 _CN.LOFTR.LOSS.FINE_CORRECT_THR = 1.0  # for filtering valid fine-level gts (some gt matches might fall out of the fine-level window)
+
+# ==== NEW: score head loss weight ====
+# >0 时，LoFTRLoss 会从 coarse_scores 上加 BCE-with-logits 监督（+ 可选稀疏正则）
+_CN.LOFTR.LOSS.SCORE_WEIGHT = 0.0
 
 
 ##############  Dataset  ##############
